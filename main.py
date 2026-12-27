@@ -1,12 +1,16 @@
-from src.loader import load_repository
+from git import Repo
 from pathlib import Path
 
-files = load_repository("sample_repo")
+repo_path = Path("repositories/psf/requests")
 
-for file in files:
-    print(file["file_path"])
-    print(file["extension"])
-    print(file["content"])
-    print("------------------------")
+repo = Repo(repo_path)
 
-print("Total files: " , len(files))
+print("Working directory:", repo.working_tree_dir)
+
+print("Is bare:", repo.bare)
+
+print("Valid HEAD:", repo.head.is_valid())
+
+print("Remote URL:", repo.remotes.origin.url)
+
+print("Commit ID:", repo.head.commit.hexsha)
