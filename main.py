@@ -1,16 +1,35 @@
-from git import Repo
-from pathlib import Path
+from src.github_loader import clone_repository
+from src.loader import load_repository
+from src.chunker import chunk_repository
 
-repo_path = Path("repositories/psf/requests")
+repo_url = "https://github.com/psf/requests"
 
-repo = Repo(repo_path)
+try:
+    repo_path = clone_repository(repo_url)
 
-print("Working directory:", repo.working_tree_dir)
+    files = load_repository(repo_path)
 
-print("Is bare:", repo.bare)
+    chunks = chunk_repository(files)
 
-print("Valid HEAD:", repo.head.is_valid())
+    print("Total files:", len(files))
+    print("Total chunks:", len(chunks))
 
-print("Remote URL:", repo.remotes.origin.url)
+    for chunk in chunks[:5]:
 
-print("Commit ID:", repo.head.commit.hexsha)
+        print("File:", chunk["file_path"])
+        print("Extension:", chunk["extension"])
+        print("Chunk index:", chunk["chunk_index"])
+        print("Start line:", chunk["start_line"])
+        print("End line:", chunk["end_line"])
+        print("Content length:", len(chunk["content"]))
+
+        print("------------------------")
+
+except ValueError as error:
+    print("Validation error:", error)
+
+except FileExistsError as error:
+    print("Repository conflict:", error)
+
+except RuntimeError as error:
+    print("Cloning error:", error)

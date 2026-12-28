@@ -1,9 +1,8 @@
-from git import Repo
+from git import Repo, InvalidGitRepositoryError, NoSuchPathError, GitCommandError
 from urllib.parse import urlparse
 import re
 from pathlib import Path
 import os
-
 def extract_repo_info(repo_url):
 
     parsed_url = urlparse(repo_url)
@@ -43,6 +42,43 @@ def extract_repo_info(repo_url):
 
     return owner, repo_name
 
+def is_valid_repository(repo_path):
+
+    try:
+        repo = Repo(repo_path)
+
+        return (not repo.bare and repo.head.is_valid())
+
+    except (InvalidGitRepositoryError, NoSuchPathError):
+        return False
+
+
+def repository_key(url):
+    owner, repo_name = extract_repo_info(url)
+
+    return owner.lower(), repo_name.lower()
+
+def is_same_repository(repo_path, repo_url):
+
+    requested_key = repository_key(repo_url)
+
+    try :
+        repo = Repo(repo_path)
+
+        if "origin" not in repo.remotes:
+            return False
+
+        origin_url = repo.remotes.origin.url
+
+        origin_key = repository_key(origin_url)
+        requested_key = repository_key(repo_url)
+
+        return origin_key == requested_key
+
+    except (InvalidGitRepositoryError, NoSuchPathError, ValueError):
+        return False
+
+
 def clone_repository(repo_url):
 
     owner, repo_name = extract_repo_info(repo_url)
@@ -58,12 +94,31 @@ def clone_repository(repo_url):
     repo_path = base_dir / owner / repo_name
 
     if repo_path.exists():
-        raise FileExistsError("Repository already exists")
+
+        if not is_valid_repository(repo_path):
+            raise FileExistsError(
+                f"Invalid Git repository at {repo_path}"
+            )
+
+        if not is_same_repository(repo_path, repo_url):
+            raise FileExistsError(
+                f"Repository origin mismatch at {repo_path}"
+            )
+
+        print("Using cached Repository")
+
+        return repo_path
 
     repo_path.parent.mkdir(parents=True, exist_ok = True)
 
     clone_url = f"https://github.com/{owner}/{repo_name}.git"
 
-    Repo.clone_from(clone_url, repo_path, depth=1)
+    try:
+        Repo.clone_from(clone_url, repo_path, depth=1)
+
+    except GitCommandError as error :
+        raise RuntimeError(
+            "Failed to clone Repository"
+        )from error
 
     return repo_path
