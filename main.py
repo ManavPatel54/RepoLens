@@ -1,108 +1,49 @@
-import torch
-from sentence_transformers import SentenceTransformer
+"""Run the Phase 1–4 RepoLens retrieval pipeline."""
 
+import argparse
+
+from src.config import DEFAULT_QUERY, DEFAULT_REPO_URL
+from src.embeddings import get_model
 from src.github_loader import clone_repository, repository_key
 from src.loader import load_repository
-from src.chunker import chunk_repository
-from src.embeddings import analyze_chunk_tokens
 from src.token_chunker import chunk_repository_by_tokens
-from src.vector_search import run_demo
-
-device = "cuda" if torch.cuda.is_available() else "cpu"
-
-model = SentenceTransformer(
-    "all-MiniLM-L6-v2",
-    device=device
-)
-
-print("Using device:", model.device)
-print("Model token limit:", model.max_seq_length)
-
-repo_url = "https://github.com/psf/requests"
-
-repo_path = clone_repository(repo_url)
-
-owner, repo_name = repository_key(repo_url)
-
-files = load_repository(repo_path)
-
-print("Total files:", len(files))
-
-chunks = chunk_repository_by_tokens(
-    files,
-    owner,
-    repo_name,
-    model.tokenizer,
-    model.max_seq_length,
-    overlap_lines=5
-)
-
-print("Total chunks:", len(chunks))
-
-stats = analyze_chunk_tokens(
-    chunks,
-    model.tokenizer,
-    model.max_seq_length
-)
-
-print("\n----- Token Analysis -----")
-
-print("Total chunks:", stats["total_chunks"])
-print("Total tokens:", stats["total_tokens"])
-print("Minimum tokens:", stats["min_tokens"])
-print("Maximum tokens:", stats["max_tokens"])
-print(f"Average tokens: {stats['avg_tokens']:.2f}")
-print("Oversized chunks:", stats["oversized_count"])
-print(f"Oversized percentage: {stats['oversized_percentage']:.2f}%")
-
-print("\n----- Oversized Chunks -----")
-
-for chunk in stats["oversized_chunks"][:10]:
-    print("Chunk ID:", chunk["chunk_id"])
-    print("Token count:", chunk["token_count"])
-    print("--------------------------")
+from src.utils import display_results
+from src.vector_search import generate_embeddings, search_chunks
 
 
-from src.chunker import find_chunk_end
-from src.embeddings import count_tokens
+def main() -> None:
+    """Load a repository, embed its chunks and print matching source passages."""
+    parser = argparse.ArgumentParser(description="Search a GitHub repository.")
+    parser.add_argument(
+        "url", nargs="?", default=DEFAULT_REPO_URL, help="GitHub HTTPS URL"
+    )
+    parser.add_argument("--query", default=DEFAULT_QUERY, help="Question to search for")
+    args = parser.parse_args()
 
-for file in files:
+    if not args.query.strip():
+        parser.error("Enter a nonempty question.")
 
-    if file["file_path"] == "HISTORY.md":
+    try:
+        owner, name = repository_key(args.url)
+        print(f"Loading {owner}/{name}...")
+        files = load_repository(clone_repository(args.url))
+        print(f"Loaded {len(files)} supported files.")
+        if not any(file["content"].strip() for file in files):
+            raise ValueError("No nonblank supported source files found.")
 
-        lines = file["content"].splitlines(keepends=True)
-
-        end = find_chunk_end(
-            lines,
-            0,
-            model.tokenizer,
-            model.max_seq_length
+        model = get_model()
+        print(f"Using {model.device} with a {model.max_seq_length}-token limit.")
+        chunks = chunk_repository_by_tokens(
+            files, owner, name, model.tokenizer, model.max_seq_length
         )
+        print(f"Validating and embedding {len(chunks)} chunks...")
+        embeddings = generate_embeddings(chunks, model)
+        results = search_chunks(args.query, chunks, embeddings, model)
+    except (OSError, ValueError, RuntimeError) as error:
+        parser.exit(1, f"RepoLens: {error}\n")
 
-        content = "".join(lines[:end])
-
-        print("File:", file["file_path"])
-        print("Start line:", 1)
-        print("End line:", end)
-        print("Total lines:", end)
-        print("Token count:", count_tokens(content, model.tokenizer))
-
-        if end < len(lines):
-
-            next_content = "".join(lines[:end + 1])
-
-            print(
-                "Tokens after adding next line:",
-                count_tokens(next_content, model.tokenizer)
-            )
-
-        break
+    display_results(args.query, results)
 
 
-print("\n----- Embedding Generation -----")
-
-embeddings = run_demo(
-    chunks,
-    model,
-    batch_size=32
-)
+if __name__ == "__main__":
+    main()

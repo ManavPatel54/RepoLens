@@ -1,5 +1,26 @@
+# Local environments and configuration
 venv/
-__pycache__/
+.venv/
+env/
 .env
-*.pyc
+.env.*
+!.env.example
+*.pem
+*.key
 .vscode/
+.idea/
+*.iml
+
+# Python and tool caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.cache/
+*.egg-info/
+
+# Downloaded repositories
+/repositories/

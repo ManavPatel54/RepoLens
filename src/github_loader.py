@@ -1,125 +1,96 @@
-from git import Repo, InvalidGitRepositoryError, NoSuchPathError, GitCommandError
-from urllib.parse import urlparse
-import re
-from pathlib import Path
+"""Validate GitHub URLs and reuse verified shallow clones."""
+
 import os
+import re
+from configparser import Error as ConfigError
+from pathlib import Path
+from urllib.parse import urlsplit
 
-def extract_repo_info(repo_url):
+from git import GitCommandError, InvalidGitRepositoryError, NoSuchPathError, Repo
 
-    parsed_url = urlparse(repo_url)
+from src.config import REPOSITORIES_DIR
 
-    if parsed_url.scheme != "https":
-        raise ValueError("Only HTTPS URLs are supported")
 
-    if parsed_url.netloc.lower() != "github.com":
-        raise ValueError("Invalid domain")
+REPOSITORY_ERRORS = (
+    InvalidGitRepositoryError, NoSuchPathError, GitCommandError,
+    OSError, ConfigError, ValueError,
+)
 
-    path = parsed_url.path.strip("/").removesuffix(".git")
 
-    parts = path.split("/")
+def extract_repo_info(repo_url: str) -> tuple[str, str]:
+    """Parse an HTTPS GitHub repository URL into safe path components."""
+    if not isinstance(repo_url, str) or not repo_url.isprintable() or " " in repo_url:
+        raise ValueError("Expected a GitHub URL without whitespace or controls.")
 
-    if len(parts) != 2 :
-        raise ValueError("Not valid path")
+    parsed = urlsplit(repo_url)
+    if parsed.scheme != "https" or parsed.netloc.lower() != "github.com":
+        raise ValueError("Use an HTTPS URL on github.com.")
+    if "?" in repo_url or "#" in repo_url:
+        raise ValueError("Use the repository URL without a query or fragment.")
 
-    owner, repo_name = parts
+    parts = parsed.path.removesuffix("/").split("/")
+    if len(parts) != 3 or parts[0]:
+        raise ValueError("Expected https://github.com/owner/repository.")
 
-    if not owner or not repo_name:
-        raise ValueError("Repository owner and name cannot be empty")
+    _, owner, name = parts
+    name = name.removesuffix(".git")
+    if not re.fullmatch(r"[a-zA-Z0-9]+(?:-[a-zA-Z0-9]+)*", owner):
+        raise ValueError("Invalid GitHub owner.")
+    if not re.fullmatch(r"[a-zA-Z0-9._-]+", name) or name in {".", ".."}:
+        raise ValueError("Invalid repository name.")
+    if os.name == "nt" and (os.path.isreserved(owner) or os.path.isreserved(name)):
+        raise ValueError("Invalid Windows directory name.")
+    return owner, name
 
-    if (
-        owner.startswith("-") 
-        or owner.endswith("-") 
-        or "--" in owner 
-        or not re.fullmatch(r"[a-zA-Z0-9-]+", owner)
-    ):
-        raise ValueError("Owner name not valid")
 
-    if (
-        not re.fullmatch(r"[a-zA-Z0-9._-]+", repo_name) 
-        or repo_name in {"." , ".."}
-    ):
-        raise ValueError("Repository name is invalid")
-        
+def repository_key(url: str) -> tuple[str, str]:
+    """Use GitHub's case-insensitive identity for cache paths and chunk IDs."""
+    owner, name = extract_repo_info(url)
+    return owner.lower(), name.lower()
 
-    return owner, repo_name
 
-def is_valid_repository(repo_path):
-
+def is_valid_repository(repo_path: str | Path) -> bool:
+    """Require a non-bare working tree with a valid HEAD."""
     try:
-        repo = Repo(repo_path)
-
-        return (not repo.bare and repo.head.is_valid())
-
-    except (InvalidGitRepositoryError, NoSuchPathError):
+        with Repo(repo_path) as repo:
+            return not repo.bare and repo.head.is_valid()
+    except REPOSITORY_ERRORS:
         return False
 
 
-def repository_key(url):
-    owner, repo_name = extract_repo_info(url)
-
-    return owner.lower(), repo_name.lower()
-
-def is_same_repository(repo_path, repo_url):
-
-    requested_key = repository_key(repo_url)
-
-    try :
-        repo = Repo(repo_path)
-
-        if "origin" not in repo.remotes:
-            return False
-
-        origin_url = repo.remotes.origin.url
-
-        origin_key = repository_key(origin_url)
-        requested_key = repository_key(repo_url)
-
-        return origin_key == requested_key
-
-    except (InvalidGitRepositoryError, NoSuchPathError, ValueError):
+def is_same_repository(repo_path: str | Path, repo_url: str) -> bool:
+    """Check the actual origin without fetching from it."""
+    requested = repository_key(repo_url)
+    try:
+        with Repo(repo_path) as repo:
+            if "origin" not in repo.remotes:
+                return False
+            origin = next(repo.remotes.origin.urls, None)
+            return origin is not None and repository_key(origin) == requested
+    except REPOSITORY_ERRORS:
         return False
 
 
-def clone_repository(repo_url):
+def clone_repository(repo_url: str) -> Path:
+    """Clone once, refusing to overwrite invalid or unrelated cached data."""
+    owner, name = repository_key(repo_url)
+    path = REPOSITORIES_DIR / owner / name
+    for directory in (REPOSITORIES_DIR, path.parent, path):
+        if directory.is_symlink() or directory.is_junction():
+            raise ValueError(f"Refusing linked cache directory: {directory}")
 
-    owner, repo_name = extract_repo_info(repo_url)
+    if path.exists():
+        if not path.is_dir() or not is_valid_repository(path):
+            raise FileExistsError(f"Invalid Git repository at {path}")
+        if not is_same_repository(path, repo_url):
+            raise FileExistsError(f"Repository origin mismatch at {path}")
+        return path
 
-    if os.name == "nt" and (
-        os.path.isreserved(owner)
-        or os.path.isreserved(repo_name)
-    ):
-        raise ValueError("Invalid Windows directory name")
-
-    base_dir = Path("repositories")
-
-    repo_path = base_dir / owner / repo_name
-
-    if repo_path.exists():
-
-        if not is_valid_repository(repo_path):
-            raise FileExistsError(
-                f"Invalid Git repository at {repo_path}"
-            )
-
-        if not is_same_repository(repo_path, repo_url):
-            raise FileExistsError(
-                f"Repository origin mismatch at {repo_path}"
-            )
-
-        print("Using cached Repository")
-
-        return repo_path
-
-    repo_path.parent.mkdir(parents=True, exist_ok = True)
-
-    clone_url = f"https://github.com/{owner}/{repo_name}.git"
-
+    path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        Repo.clone_from(clone_url, repo_path, depth=1)
-
-    except GitCommandError as error :
+        Repo.clone_from(f"https://github.com/{owner}/{name}.git", path, depth=1).close()
+    except GitCommandError as error:
         raise RuntimeError(
-            "Failed to clone Repository"
-        )from error
-
-    return repo_path
+            f"Could not clone {owner}/{name}. Check the URL, access and connection."
+        ) from error
+    return path

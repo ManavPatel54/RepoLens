@@ -1,10 +1,23 @@
+"""In-memory semantic retrieval using normalized NumPy vectors."""
+
 import numpy as np
 
+from src.config import BATCH_SIZE, TOP_K
 from src.embeddings import count_tokens
 
 
-def _encode(texts, model, batch_size, show_progress):
-    """Use the same encoder and normalization for both source code and questions."""
+def _validate_matrix(vectors: np.ndarray, rows: int) -> None:
+    """A dot product equals cosine similarity only for unit vectors."""
+    if vectors.ndim != 2 or len(vectors) != rows:
+        raise ValueError("Expected one embedding row per input.")
+    if not np.isfinite(vectors).all():
+        raise ValueError("Embeddings contain NaN or infinite values.")
+    if not np.allclose(np.linalg.norm(vectors, axis=1), 1.0, atol=1e-4):
+        raise ValueError("Every embedding must have unit length.")
+
+
+def _encode(texts: list[str], model, batch_size: int, show_progress: bool) -> np.ndarray:
+    """Apply identical encoding and normalization to source text and questions."""
     vectors = model.encode(
         texts,
         batch_size=batch_size,
@@ -13,25 +26,17 @@ def _encode(texts, model, batch_size, show_progress):
         show_progress_bar=show_progress,
     )
     vectors = np.asarray(vectors, dtype=np.float32)
-
-    if vectors.ndim != 2 or len(vectors) != len(texts):
-        raise ValueError("Expected one embedding row per input.")
-
-    if not np.isfinite(vectors).all():
-        raise ValueError("The model returned NaN or infinite values.")
-
-    norms = np.linalg.norm(vectors, axis=1)
-    if not np.allclose(norms, 1.0, atol=1e-4):
-        raise ValueError("Every embedding must have unit length.")
-
+    _validate_matrix(vectors, len(texts))
     return vectors
 
 
-def generate_embeddings(chunks, model, batch_size=32):
-    """Return a normalized matrix whose row i represents chunks[i]."""
+def generate_embeddings(
+    chunks: list[dict], model, batch_size: int = BATCH_SIZE,
+) -> np.ndarray:
+    """Validate token lengths before encoding row i from chunks[i]."""
     if not chunks:
         raise ValueError("No chunks to embed. Check the loader and chunker.")
-    if not isinstance(batch_size, int) or batch_size < 1:
+    if type(batch_size) is not int or batch_size < 1:
         raise ValueError("batch_size must be a positive integer.")
 
     texts = []
@@ -48,14 +53,28 @@ def generate_embeddings(chunks, model, batch_size=32):
     return _encode(texts, model, batch_size, show_progress=True)
 
 
-def search_chunks(query, chunks, embeddings, model, k=3):
-    """Rank the original chunks. Keep the query score separate from stored data."""
-    if not isinstance(k, int) or k < 1:
+def _top_indices(scores: np.ndarray, k: int) -> np.ndarray:
+    """Select the best scores and break ties by original source order."""
+    k = min(k, len(scores))
+    split = len(scores) - k
+    candidates = np.argpartition(scores, split)[split:]
+    # Partitioning can choose arbitrary entries among ties at the cutoff.
+    cutoff = scores[candidates].min()
+    higher = candidates[scores[candidates] > cutoff]
+    tied = np.flatnonzero(scores == cutoff)[:k - len(higher)]
+    selected = np.concatenate((higher, tied))
+    return selected[np.lexsort((selected, -scores[selected]))]
+
+
+def search_chunks(
+    query: str, chunks: list[dict], embeddings: np.ndarray, model, k: int = TOP_K,
+) -> list[dict]:
+    """Return ranked copies so each score belongs only to the current query."""
+    if type(k) is not int or k < 1:
         raise ValueError("k must be a positive integer.")
-    if not query.strip():
+    if not isinstance(query, str) or not query.strip():
         raise ValueError("Enter a nonempty question.")
-    if embeddings.ndim != 2 or len(chunks) != len(embeddings):
-        raise ValueError("The embedding matrix must have one row per chunk.")
+    _validate_matrix(embeddings, len(chunks))
     if not chunks:
         return []
     if count_tokens(query, model.tokenizer) > model.max_seq_length:
@@ -65,35 +84,8 @@ def search_chunks(query, chunks, embeddings, model, k=3):
     if embeddings.shape[1] != len(query_vector):
         raise ValueError("Use the same model for chunks and queries.")
 
-    # With normalized vectors a dot product gives cosine similarity.
     scores = embeddings @ query_vector
-    k = min(k, len(scores))
-    split = len(scores) - k
-    candidates = np.argpartition(scores, split)[split:]
-    ranked = candidates[np.argsort(scores[candidates])[::-1]]
-
     return [
         {**chunks[i], "similarity_score": float(scores[i])}
-        for i in ranked
+        for i in _top_indices(scores, k)
     ]
-
-
-def run_demo(chunks, model, batch_size=32):
-    """Encode the repository once, then display the top three source passages."""
-    embeddings = generate_embeddings(chunks, model, batch_size)
-    print(f"Embedding shape: {embeddings.shape}")
-    print(f"Matrix size: {embeddings.nbytes / 1024**2:.2f} MiB")
-    print("All rows are finite and normalized.")
-
-    question = "How does Requests add HTTP Basic authentication to a request?"
-    print(f"\nQuestion: {question}")
-    results = search_chunks(question, chunks, embeddings, model, k=3)
-    for rank, result in enumerate(results, start=1):
-        print(
-            f"\n{rank}. {result['file_path']} "
-            f"(lines {result['start_line']}-{result['end_line']}) "
-            f"score={result['similarity_score']:.4f}"
-        )
-        print(result["content"][:300])
-
-    return embeddings
